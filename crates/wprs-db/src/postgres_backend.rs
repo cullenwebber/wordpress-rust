@@ -1,21 +1,25 @@
-//! PostgreSQL backend for `wprs-db` using `postgres` + pure-Rust `rustls` TLS.
+//! PostgreSQL backend for `wprs-db` using `tokio-postgres` + pure-Rust `rustls` TLS.
+//!
+//! Runs async I/O on a dedicated internal Tokio runtime so synchronous `wprs-db`
+//! calls work safely from any thread — including inside `#[tokio::main]` (`wprs install`,
+//! `wprs serve` boot, `wprs wp`), Rayon worker threads, and unit tests.
 //!
 //! Ready out-of-the-box for Neon (Vercel Postgres), Supabase, AWS RDS, Cloud SQL,
-//! and self-hosted PostgreSQL 14+. Uses `stmt.params()` type introspection to adapt
-//! WordPress's loosely typed string/integer parameters to exact PostgreSQL wire types,
-//! and appends `RETURNING <pk>` on `INSERT` statements to emulate `LAST_INSERT_ID()`.
+//! and self-hosted PostgreSQL 14+.
 
 use crate::DbError;
 use crate::dialect::{DatabaseDriver, TranslatedSql, canonical_pg_column_name, translate};
 use crate::sqlite_backend::{DbParam, QueryOutcome};
-use postgres::{
-    Client, Config as PgConfig, NoTls, Row as PgRow,
-    types::{ToSql, Type},
-};
 use rustls::{ClientConfig as RustlsConfig, RootCertStore};
 use std::{
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    future::Future,
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
+};
+use tokio::runtime::{Builder as RtBuilder, Handle, Runtime};
+use tokio_postgres::{
+    Client, Config as PgConfig, NoTls, Row as PgRow,
+    types::{ToSql, Type},
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
@@ -25,6 +29,36 @@ pub enum PgSslMode {
     Disable,
     Prefer,
     Require,
+}
+
+fn pg_runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        RtBuilder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("wprs-pg-io")
+            .enable_all()
+            .build()
+            .expect("failed to start wprs postgres IO runtime")
+    })
+}
+
+/// Drive a PostgreSQL future synchronously without ever panicking when called
+/// from inside an outer Tokio runtime (e.g. `#[tokio::main]` during boot/install).
+fn run_pg<F, T>(fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if Handle::try_current().is_err() {
+        pg_runtime().block_on(fut)
+    } else {
+        let (tx, rx) = mpsc::sync_channel(1);
+        pg_runtime().spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv().expect("wprs postgres IO task dropped")
+    }
 }
 
 #[derive(Clone)]
@@ -37,7 +71,7 @@ struct PostgresPoolInner {
     ssl_mode: PgSslMode,
     max_conns: usize,
     timeout: Duration,
-    idle: Mutex<Vec<(Client, Instant)>>,
+    idle: Mutex<Vec<(Arc<Client>, Instant)>>,
     checked_out: Mutex<usize>,
     available: Condvar,
 }
@@ -67,7 +101,7 @@ fn host_implies_tls(host: &str) -> bool {
         || h.ends_with(".railway.app")
 }
 
-/// Build a `postgres::Config` + `PgSslMode` from either a connection URL or discrete fields.
+/// Build a `tokio_postgres::Config` + `PgSslMode` from either a connection URL or discrete fields.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pg_config(
     url: Option<&str>,
@@ -116,7 +150,7 @@ pub fn build_pg_config(
         }
         let db = parsed.path().trim_start_matches('/');
         if !db.is_empty() {
-            cfg.dbname(&percent_decode(db));
+            cfg.dbname(percent_decode(db));
         }
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
@@ -127,10 +161,10 @@ pub fn build_pg_config(
                     _ => {}
                 },
                 "options" => {
-                    cfg.options(&v);
+                    cfg.options(v.as_ref());
                 }
                 "application_name" => {
-                    cfg.application_name(&v);
+                    cfg.application_name(v.as_ref());
                 }
                 _ => {}
             }
@@ -177,21 +211,46 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn connect_pg_client(cfg: &PgConfig, ssl_mode: PgSslMode) -> Result<Client, DbError> {
-    match ssl_mode {
-        PgSslMode::Disable => cfg.connect(NoTls).map_err(|_| DbError::Connection),
-        PgSslMode::Require => {
-            let tls = MakeRustlsConnect::new(shared_rustls_config());
-            cfg.connect(tls).map_err(|_| DbError::Connection)
-        }
-        PgSslMode::Prefer => {
-            let tls = MakeRustlsConnect::new(shared_rustls_config());
-            match cfg.connect(tls) {
-                Ok(client) => Ok(client),
-                Err(_) => cfg.connect(NoTls).map_err(|_| DbError::Connection),
+fn connect_pg_client(cfg: &PgConfig, ssl_mode: PgSslMode) -> Result<Arc<Client>, DbError> {
+    let cfg = cfg.clone();
+    run_pg(async move {
+        match ssl_mode {
+            PgSslMode::Disable => {
+                let (client, conn) = cfg.connect(NoTls).await.map_err(|_| DbError::Connection)?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Ok(Arc::new(client))
+            }
+            PgSslMode::Require => {
+                let tls = MakeRustlsConnect::new(shared_rustls_config());
+                let (client, conn) = cfg.connect(tls).await.map_err(|_| DbError::Connection)?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Ok(Arc::new(client))
+            }
+            PgSslMode::Prefer => {
+                let tls = MakeRustlsConnect::new(shared_rustls_config());
+                match cfg.connect(tls).await {
+                    Ok((client, conn)) => {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        Ok(Arc::new(client))
+                    }
+                    Err(_) => {
+                        let (client, conn) =
+                            cfg.connect(NoTls).await.map_err(|_| DbError::Connection)?;
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        Ok(Arc::new(client))
+                    }
+                }
             }
         }
-    }
+    })
 }
 
 impl PostgresPool {
@@ -224,10 +283,17 @@ impl PostgresPool {
             .map_err(|_| DbError::Connection)?;
         loop {
             let popped = self.inner.idle.lock().ok().and_then(|mut idle| idle.pop());
-            if let Some((mut client, last_used)) = popped {
+            if let Some((client, last_used)) = popped {
                 let stale = last_used.elapsed() >= Duration::from_secs(30);
-                if client.is_closed() || (stale && client.simple_query("SELECT 1").is_err()) {
-                    // Drop dead connection and continue loop to get/open another.
+                let healthy = if client.is_closed() {
+                    false
+                } else if stale {
+                    let c = Arc::clone(&client);
+                    run_pg(async move { c.simple_query("SELECT 1").await.is_ok() })
+                } else {
+                    true
+                };
+                if !healthy {
                     drop(client);
                     continue;
                 }
@@ -276,18 +342,21 @@ impl PostgresPool {
 }
 
 pub struct PostgresPooledConn {
-    client: Option<Client>,
+    client: Option<Arc<Client>>,
     pool: Arc<PostgresPoolInner>,
     dirty: bool,
 }
 
 impl Drop for PostgresPooledConn {
     fn drop(&mut self) {
-        if let Some(mut client) = self.client.take()
+        if let Some(client) = self.client.take()
             && !client.is_closed()
         {
             if self.dirty {
-                let _ = client.simple_query("ROLLBACK; DISCARD TEMP;");
+                let c = Arc::clone(&client);
+                run_pg(async move {
+                    let _ = c.simple_query("ROLLBACK; DISCARD TEMP;").await;
+                });
             }
             if !client.is_closed()
                 && let Ok(mut idle) = self.pool.idle.lock()
@@ -439,7 +508,7 @@ fn pg_cell_to_bytes(row: &PgRow, idx: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn map_pg_err(e: postgres::Error) -> (u16, String) {
+fn map_pg_err(e: tokio_postgres::Error) -> (u16, String) {
     let code = if let Some(db) = e.as_db_error() {
         match db.code().code() {
             "23505" => 1062, // unique_violation -> MySQL ER_DUP_ENTRY
@@ -486,12 +555,15 @@ impl PostgresPooledConn {
             TranslatedSql::Multi(stmts) => {
                 let client = self
                     .client
-                    .as_mut()
+                    .as_ref()
+                    .map(Arc::clone)
                     .ok_or((2006, "Postgres closed".into()))?;
-                for stmt in stmts {
-                    client.batch_execute(&stmt).map_err(map_pg_err)?;
-                }
-                Ok(QueryOutcome::default())
+                run_pg(async move {
+                    for stmt in stmts {
+                        client.batch_execute(&stmt).await.map_err(map_pg_err)?;
+                    }
+                    Ok(QueryOutcome::default())
+                })
             }
             TranslatedSql::Statement {
                 sql,
@@ -500,22 +572,31 @@ impl PostgresPooledConn {
             } => {
                 let client = self
                     .client
-                    .as_mut()
+                    .as_ref()
+                    .map(Arc::clone)
                     .ok_or((2006, "Postgres closed".into()))?;
-                let mut outcome = run_single_pg(client, original_sql, &sql, params, returning_pk)?;
-                if let Some(count_sql) = found_rows_sql {
-                    let count_out = run_single_pg(client, &count_sql, &count_sql, params, None)?;
-                    let cnt = count_out
-                        .rows
-                        .first()
-                        .and_then(|r| r.first())
-                        .and_then(|v| v.as_deref())
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    outcome.found_rows = Some(cnt);
-                }
-                Ok(outcome)
+                let original = original_sql.to_owned();
+                let owned_params = params.to_vec();
+                run_pg(async move {
+                    let mut outcome =
+                        run_single_pg(&client, &original, &sql, &owned_params, returning_pk)
+                            .await?;
+                    if let Some(count_sql) = found_rows_sql {
+                        let count_out =
+                            run_single_pg(&client, &count_sql, &count_sql, &owned_params, None)
+                                .await?;
+                        let cnt = count_out
+                            .rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .and_then(|v| v.as_deref())
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        outcome.found_rows = Some(cnt);
+                    }
+                    Ok(outcome)
+                })
             }
         }
     }
@@ -523,15 +604,16 @@ impl PostgresPooledConn {
     pub fn exec_raw_ddl(&mut self, sql: &str) -> Result<(), (u16, String)> {
         let client = self
             .client
-            .as_mut()
+            .as_ref()
+            .map(Arc::clone)
             .ok_or((2006, "Postgres closed".into()))?;
-        client.batch_execute(sql).map_err(map_pg_err)?;
-        Ok(())
+        let owned = sql.to_owned();
+        run_pg(async move { client.batch_execute(&owned).await.map_err(map_pg_err) })
     }
 }
 
-fn run_single_pg(
-    client: &mut Client,
+async fn run_single_pg(
+    client: &Client,
     original_sql: &str,
     sql: &str,
     params: &[DbParam],
@@ -540,7 +622,7 @@ fn run_single_pg(
     let trimmed = sql.trim();
     let upper = trimmed.to_ascii_uppercase();
 
-    // Transaction control / simple statements with no parameters
+    // Transaction control / DDL statements with no parameters
     if params.is_empty()
         && (upper == "BEGIN"
             || upper == "COMMIT"
@@ -550,7 +632,7 @@ fn run_single_pg(
             || upper.starts_with("ALTER ")
             || upper.starts_with("TRUNCATE "))
     {
-        client.batch_execute(trimmed).map_err(map_pg_err)?;
+        client.batch_execute(trimmed).await.map_err(map_pg_err)?;
         return Ok(QueryOutcome::default());
     }
 
@@ -560,7 +642,7 @@ fn run_single_pg(
         && !upper.contains("RETURNING")
     {
         let with_returning = format!("{trimmed} RETURNING {pk}");
-        if let Ok(stmt) = client.prepare(&with_returning) {
+        if let Ok(stmt) = client.prepare(&with_returning).await {
             let boxed: Vec<PgBoxedParam> = params
                 .iter()
                 .zip(stmt.params().iter())
@@ -568,7 +650,7 @@ fn run_single_pg(
                 .collect();
             let refs: Vec<&(dyn ToSql + Sync)> =
                 boxed.iter().map(PgBoxedParam::as_to_sql).collect();
-            let rows = client.query(&stmt, &refs).map_err(map_pg_err)?;
+            let rows = client.query(&stmt, &refs).await.map_err(map_pg_err)?;
             let affected = rows.len() as u64;
             let insert_id = rows
                 .last()
@@ -590,7 +672,7 @@ fn run_single_pg(
         }
     }
 
-    let stmt = client.prepare(trimmed).map_err(map_pg_err)?;
+    let stmt = client.prepare(trimmed).await.map_err(map_pg_err)?;
     let boxed: Vec<PgBoxedParam> = params
         .iter()
         .zip(stmt.params().iter())
@@ -599,7 +681,7 @@ fn run_single_pg(
     let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(PgBoxedParam::as_to_sql).collect();
 
     if stmt.columns().is_empty() {
-        let affected = client.execute(&stmt, &refs).map_err(map_pg_err)?;
+        let affected = client.execute(&stmt, &refs).await.map_err(map_pg_err)?;
         return Ok(QueryOutcome {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -615,7 +697,7 @@ fn run_single_pg(
         .iter()
         .map(|c| canonical_pg_column_name(original_sql, c.name()).into_owned())
         .collect();
-    let pg_rows = client.query(&stmt, &refs).map_err(map_pg_err)?;
+    let pg_rows = client.query(&stmt, &refs).await.map_err(map_pg_err)?;
     let mut rows = Vec::with_capacity(pg_rows.len());
     for row in &pg_rows {
         let mut vals = Vec::with_capacity(columns.len());
@@ -665,5 +747,18 @@ mod tests {
         assert!(host_implies_tls("db.abc.supabase.co"));
         assert!(!host_implies_tls("127.0.0.1"));
         assert!(!host_implies_tls("localhost"));
+    }
+
+    #[test]
+    fn run_pg_works_both_outside_and_inside_outer_tokio_runtime() {
+        let outside = run_pg(async { 40 + 2 });
+        assert_eq!(outside, 42);
+
+        let outer = RtBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let inside = outer.block_on(async { run_pg(async { 20 + 22 }) });
+        assert_eq!(inside, 42);
     }
 }
