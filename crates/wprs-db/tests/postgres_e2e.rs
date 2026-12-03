@@ -236,4 +236,32 @@ fn postgres_live_lifecycle_when_configured() {
         )
         .unwrap();
     assert_eq!(by_hex, vec![b"neon-post".to_vec()]);
+
+    // Verify explicit-PK insert (like WP installer seeding term_id = 1) advances BIGSERIAL
+    // so subsequent auto-increment inserts get term_id = 2 without a duplicate key error.
+    let t1 = db
+        .insert_row(
+            &mut conn,
+            "terms",
+            &[
+                ("term_id", Field::Int(1)),
+                ("name", Field::text("Uncategorized")),
+                ("slug", Field::text("uncategorized")),
+                ("term_group", Field::Int(0)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(t1, 1);
+    let t2 = db
+        .insert_row(
+            &mut conn,
+            "terms",
+            &[
+                ("name", Field::text("News")),
+                ("slug", Field::text("news")),
+                ("term_group", Field::Int(0)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(t2, 2);
 }

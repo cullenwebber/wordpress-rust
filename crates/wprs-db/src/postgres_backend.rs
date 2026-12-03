@@ -8,7 +8,9 @@
 //! and self-hosted PostgreSQL 14+.
 
 use crate::DbError;
-use crate::dialect::{DatabaseDriver, TranslatedSql, canonical_pg_column_name, translate};
+use crate::dialect::{
+    DatabaseDriver, TranslatedSql, canonical_pg_column_name, pg_explicit_pk_insert_table, translate,
+};
 use crate::sqlite_backend::{DbParam, QueryOutcome};
 use rustls::{ClientConfig as RustlsConfig, RootCertStore};
 use std::{
@@ -751,6 +753,19 @@ async fn run_single_pg(
                         .and_then(|s| s.parse::<u64>().ok())
                 })
                 .unwrap_or(0);
+            // MySQL/SQLite advance AUTO_INCREMENT when rows are inserted with an explicit
+            // primary key (e.g. WordPress installer seeding `term_id = 1` or `ID = 1`);
+            // PostgreSQL BIGSERIAL sequences do not advance automatically on explicit PKs.
+            if affected > 0
+                && let Some(tbl) = pg_explicit_pk_insert_table(base, pk)
+            {
+                let safe_tbl = tbl.replace('"', "\"\"");
+                let safe_tbl_lit = safe_tbl.replace('\'', "''");
+                let sync_sql = format!(
+                    "SELECT setval(pg_get_serial_sequence('\"{safe_tbl_lit}\"', '{pk}'), COALESCE((SELECT MAX(\"{pk}\") FROM \"{safe_tbl}\"), 1), true)"
+                );
+                let _ = client.simple_query(&sync_sql).await;
+            }
             return Ok(QueryOutcome {
                 columns: Vec::new(),
                 rows: Vec::new(),

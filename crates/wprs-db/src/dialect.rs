@@ -789,6 +789,48 @@ fn extract_insert_target_table(toks: &[Tok], ns: &[usize]) -> Option<String> {
     }
 }
 
+/// If `sql` is an `INSERT` into a table that explicitly supplies the auto-increment
+/// primary key `pk` (either by naming `pk` in the column list or by omitting the column
+/// list altogether), returns the lowercased table name so PostgreSQL's `BIGSERIAL`
+/// sequence can be advanced past `MAX(pk)` just like MySQL `AUTO_INCREMENT`.
+pub fn pg_explicit_pk_insert_table(sql: &str, pk: &str) -> Option<String> {
+    let toks = tokenize(sql);
+    let ns = non_space_indices(&toks);
+    if ns.len() < 3 || !toks[ns[0]].is_word("INSERT") {
+        return None;
+    }
+    let mut pos = 1;
+    if ns.get(pos).is_some_and(|&i| toks[i].is_word("IGNORE")) {
+        pos += 1;
+    }
+    if ns.get(pos).is_some_and(|&i| toks[i].is_word("INTO")) {
+        pos += 1;
+    }
+    let tbl = match &toks[*ns.get(pos)?] {
+        Tok::Word(w) | Tok::Backtick(w) | Tok::DoubleQuoted(w) => w.to_ascii_lowercase(),
+        _ => return None,
+    };
+    let next_tok_idx = *ns.get(pos + 1)?;
+    if !matches!(toks[next_tok_idx], Tok::LParen) {
+        // Positional `INSERT INTO tbl VALUES (...)` supplies every column including `pk`.
+        return Some(tbl);
+    }
+    let close = find_matching_rparen(&toks, next_tok_idx)?;
+    for arg in split_args(&toks[next_tok_idx + 1..close]) {
+        for t in arg {
+            match t {
+                Tok::Word(w) | Tok::Backtick(w) | Tok::DoubleQuoted(w)
+                    if w.eq_ignore_ascii_case(pk) =>
+                {
+                    return Some(tbl);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Find the matching `RParen` index for an `LParen` at `open_idx`.
 fn find_matching_rparen(toks: &[Tok], open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
@@ -2248,5 +2290,27 @@ mod tests {
             assert!(out.contains("t.slug = 'it''s'"), "{drv:?}: {out}");
             assert!(!out.contains("_binary"), "{drv:?}: {out}");
         }
+    }
+
+    #[test]
+    fn detects_explicit_pk_inserts_for_postgres_sequence_sync() {
+        assert_eq!(
+            pg_explicit_pk_insert_table(
+                "INSERT INTO \"wp_terms\" (\"term_id\", \"name\") VALUES ($1, $2)",
+                "term_id"
+            ),
+            Some("wp_terms".to_owned())
+        );
+        assert_eq!(
+            pg_explicit_pk_insert_table(
+                "INSERT INTO \"wp_terms\" (\"name\", \"slug\") VALUES ($1, $2)",
+                "term_id"
+            ),
+            None
+        );
+        assert_eq!(
+            pg_explicit_pk_insert_table("INSERT INTO \"wp_terms\" VALUES ($1, $2)", "term_id"),
+            Some("wp_terms".to_owned())
+        );
     }
 }
