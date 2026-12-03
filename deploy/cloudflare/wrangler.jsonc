@@ -9,7 +9,7 @@
   "containers": [
     {
       "class_name": "WprsContainer",
-      "image": "../../deploy/Dockerfile",
+      "image": "../../Dockerfile",
       "max_instances": 5,
       "instance_type": "basic"
     }

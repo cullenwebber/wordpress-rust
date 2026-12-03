@@ -84,7 +84,7 @@ cp deploy/wprs.toml.sqlite.example wprs.toml
 ./target/release/wprs serve --config wprs.toml --listen 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080/` for the site or `/wp-admin/` for the dashboard. For Docker, Cloudflare Containers, or Neon Postgres + R2/Vercel Blob, see [Deployment](docs/DEPLOY.md).
+Open `http://127.0.0.1:8080/` for the site or `/wp-admin/` for the dashboard. For Vercel (root `Dockerfile` + Neon Postgres + Vercel Blob), Cloudflare Containers (`deploy/cloudflare/` + R2), or Docker, see [Deployment](docs/DEPLOY.md).
 
 ## Configuration
 
