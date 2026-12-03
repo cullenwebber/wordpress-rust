@@ -261,13 +261,57 @@ The container runs as the unprivileged `wprs` user (UID 1000), exposes port `808
 3. Add a **Cache Rule** to cache static assets at the edge (`/wp-includes/*`, `/wp-content/themes/*`, `/wp-content/plugins/*`, `/wp-content/uploads/*`) while bypassing edge HTML caching whenever the request path starts with `/wp-admin`, `/wp-login.php`, `/wp-json`, or carries a `wordpress_logged_in_` or `comment_author_` cookie.
 4. Keep `FORCE_SSL_ADMIN = true` and `WP_HOME` / `WP_SITEURL` set to `https://yourdomain.com` in `wprs.toml`.
 
-### Deploying to Cloudflare Containers (or Any OCI Container Host)
+### Deploying to Cloudflare Containers + R2 + Neon Postgres
 
-[deploy/Dockerfile](../deploy/Dockerfile) builds a self-contained Debian slim runtime image (~65 MiB + static assets) listening on `0.0.0.0:8080` with `GET /__wprs/health`:
+[deploy/Dockerfile](../deploy/Dockerfile) builds a self-contained Debian slim runtime image listening on `0.0.0.0:${PORT:-8080}` with `GET /__wprs/health`. When no `wprs.toml` is mounted, [deploy/entrypoint.sh](../deploy/entrypoint.sh) automatically generates one from environment variables (`DATABASE_URL`, `R2_*` / `S3_*` / `BLOB_READ_WRITE_TOKEN`, and `WPRS_SECRET_SEED`).
 
-- Supply `wprs.toml` via secret volume mount or startup script pointing `[database]` at a managed MySQL 8.0 endpoint (e.g., PlanetScale / Cloud SQL / RDS / Aiven with TLS).
-- Mount persistent storage for `/srv/wprs/wp-content/uploads` (or sync media to object storage).
-- Set `[cache] shared = true` and `page_cache = true` for single-writer replicas; if running multiple concurrent write replicas behind a load balancer, set `shared = false` and `page_cache = false` (or purge via your edge CDN) so replicas never serve stale writes to each other.
+A ready-to-use Cloudflare Containers template lives in [deploy/cloudflare/](../deploy/cloudflare/):
+
+```bash
+cd deploy/cloudflare
+npx wrangler secret put DATABASE_URL          # Neon / Supabase / managed Postgres URL
+npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put R2_SECRET_ACCESS_KEY
+npx wrangler secret put WPRS_SECRET_SEED      # `openssl rand -hex 32` so login cookies persist across restarts
+# Set R2_BUCKET, R2_ENDPOINT, and R2_PUBLIC_URL as vars or secrets
+npx wrangler deploy
+```
+
+### Database Backends (MySQL, SQLite, PostgreSQL / Neon)
+
+`wprs` supports three database engines out of the box through `[database]` in `wprs.toml` (or `DATABASE_URL` / `POSTGRES_URL` / `WPRS_DATABASE_URL`):
+
+- **MySQL 8.0+ / MariaDB 10.6+** (default): see [deploy/wprs.toml.prod.example](../deploy/wprs.toml.prod.example).
+- **SQLite (single-file, zero external DB server)**: see [deploy/wprs.toml.sqlite.example](../deploy/wprs.toml.sqlite.example). Set `driver = "sqlite"` and `path = "wp-content/site.sqlite"`. Ideal for local development, small single-node sites, or embedded deploys.
+- **PostgreSQL 14+ (Neon, Vercel Postgres, Supabase, RDS)**: see [deploy/wprs.toml.postgres.example](../deploy/wprs.toml.postgres.example). TLS (`rustls` + `webpki-roots`) is built in and enabled automatically for `sslmode=require` and managed hosts like `*.neon.tech` and `*.supabase.co`.
+
+```toml
+[database]
+driver = "postgres"
+url = "postgresql://neondb_owner:PASSWORD@ep-xxx.us-east-2.aws.neon.tech/neondb?sslmode=require"
+prefix = "wp_"
+```
+
+### Remote Uploads Storage (S3, Cloudflare R2, Vercel Blob)
+
+For stateless container deployments, configure `[storage]` so uploaded media and generated thumbnails mirror automatically to object storage, and `/wp-content/uploads/*` redirects to your public CDN URL (or proxies directly from private buckets):
+
+```toml
+[storage]
+driver = "s3"                                              # "local", "s3", or "vercel_blob"
+bucket = "my-wp-uploads"
+region = "auto"                                            # "auto" for R2, or AWS region
+endpoint = "https://<account-id>.r2.cloudflarestorage.com" # omit for AWS S3
+public_url = "https://media.example.com"                   # optional CDN / R2 custom domain
+```
+
+Credentials can be passed via environment variables (`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, or `BLOB_READ_WRITE_TOKEN` for `driver = "vercel_blob"`).
+
+### Pairing with Vercel + Neon Postgres + Vercel Blob
+
+Because `wprs` is a long-running HTTP server rather than a per-request serverless function, deploy the `wprs` container on Cloudflare Containers, Fly.io, Railway, Render, or a VPS, pointed directly at your **Vercel Neon Postgres** database (`DATABASE_URL`) and **Vercel Blob** store (`BLOB_READ_WRITE_TOKEN` + `driver = "vercel_blob"`). If you host a Next.js or static frontend on Vercel, connect it to `wprs`'s REST API (`/wp-json/wp/v2/*`) or proxy `/wp-admin` and `/wp-json` through Vercel rewrites.
+
+> **Multi-replica note:** Set `[cache] shared = true` and `page_cache = true` for single-writer replicas; if running multiple concurrent write replicas behind a load balancer, set `shared = false` and `page_cache = false` (or purge via your edge CDN) so replicas never serve stale writes to each other.
 
 ---
 
