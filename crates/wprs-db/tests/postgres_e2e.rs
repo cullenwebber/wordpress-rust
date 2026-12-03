@@ -34,6 +34,10 @@ fn postgres_translator_handles_all_core_wordpress_queries() {
         "SHOW VARIABLES LIKE 'max_allowed_packet'",
         "SHOW TABLES LIKE 'wp\\_posts'",
         "SHOW COLUMNS FROM `wp_posts` LIKE 'post_category'",
+        "SHOW FULL COLUMNS FROM `wp_posts`",
+        "SHOW TABLE STATUS",
+        // Transients cleanup with CONCAT(?, SUBSTRING(...))
+        "SELECT a.option_name, b.option_name, b.option_value FROM `wp_options` a, `wp_options` b WHERE a.option_name LIKE ? AND a.option_name NOT LIKE ? AND b.option_name = CONCAT(?, SUBSTRING(a.option_name, 12))",
         // Escaped single quotes + LIKE
         "SELECT * FROM `wp_posts` WHERE post_title = 'It\\'s a test' AND post_content LIKE '%hello\\_world%'",
     ];
@@ -185,4 +189,31 @@ fn postgres_live_lifecycle_when_configured() {
     assert_eq!(rows[0][0].0, "ID");
     let found = db.query_column(&mut conn, "SELECT FOUND_ROWS()").unwrap();
     assert_eq!(found, vec![b"1".to_vec()]);
+
+    // Verify transient cleanup (CONCAT($3::text, SUBSTRING(...))), SHOW FULL COLUMNS,
+    // SHOW TABLE STATUS, and NUMERIC decoding (SUM(bigint)) against live PostgreSQL.
+    db.insert_option_row(&mut conn, b"_transient_demo", b"val", b"off")
+        .unwrap();
+    db.insert_option_row(&mut conn, b"_transient_timeout_demo", b"100", b"off")
+        .unwrap();
+    db.delete_expired_transient_rows(&mut conn, false, 200)
+        .unwrap();
+    let remaining = db
+        .query_column(
+            &mut conn,
+            "SELECT option_name FROM wp_options WHERE option_name LIKE '\\_transient\\_%'",
+        )
+        .unwrap();
+    assert!(remaining.is_empty(), "expired transient should be deleted");
+
+    let cols = db
+        .query_rows(&mut conn, "SHOW FULL COLUMNS FROM `wp_posts`")
+        .unwrap();
+    assert!(!cols.is_empty());
+    let status = db.query_rows(&mut conn, "SHOW TABLE STATUS").unwrap();
+    assert!(!status.is_empty());
+    let sum_ids = db
+        .query_column(&mut conn, "SELECT SUM(ID) FROM wp_posts")
+        .unwrap();
+    assert_eq!(sum_ids, vec![id.to_string().into_bytes()]);
 }

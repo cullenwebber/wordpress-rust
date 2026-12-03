@@ -635,16 +635,16 @@ fn translate_show(toks: &[Tok], ns: &[usize], driver: DatabaseDriver) -> Option<
         };
     }
 
-    // SHOW COLUMNS FROM tbl [LIKE 'pattern']
-    if ns.get(1).is_some_and(|&i| toks[i].is_word("COLUMNS"))
-        && ns.get(2).is_some_and(|&i| toks[i].is_word("FROM"))
+    // SHOW [FULL] COLUMNS FROM tbl [LIKE 'pattern']
+    if ns.get(pos).is_some_and(|&i| toks[i].is_word("COLUMNS"))
+        && ns.get(pos + 1).is_some_and(|&i| toks[i].is_word("FROM"))
     {
-        let tbl = match &toks[*ns.get(3)?] {
+        let tbl = match &toks[*ns.get(pos + 2)?] {
             Tok::Word(w) | Tok::Backtick(w) | Tok::DoubleQuoted(w) => w.clone(),
             _ => return None,
         };
-        let like_pat = if ns.get(4).is_some_and(|&i| toks[i].is_word("LIKE")) {
-            ns.get(5).and_then(|&i| match &toks[i] {
+        let like_pat = if ns.get(pos + 3).is_some_and(|&i| toks[i].is_word("LIKE")) {
+            ns.get(pos + 4).and_then(|&i| match &toks[i] {
                 Tok::SingleQuoted(s) => Some(s.clone()),
                 _ => None,
             })
@@ -654,7 +654,7 @@ fn translate_show(toks: &[Tok], ns: &[usize], driver: DatabaseDriver) -> Option<
         return match driver {
             DatabaseDriver::Sqlite => {
                 let mut q = format!(
-                    "SELECT name AS Field, type AS Type FROM pragma_table_info({})",
+                    "SELECT name AS \"Field\", type AS \"Type\", CASE WHEN upper(type) LIKE '%TEXT%' OR upper(type) LIKE '%CHAR%' THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\" FROM pragma_table_info({})",
                     sql_quote_literal(&tbl, driver)
                 );
                 if let Some(pat) = like_pat {
@@ -667,7 +667,7 @@ fn translate_show(toks: &[Tok], ns: &[usize], driver: DatabaseDriver) -> Option<
             }
             DatabaseDriver::Postgres => {
                 let mut q = format!(
-                    "SELECT column_name AS \"Field\", data_type AS \"Type\" FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = {}",
+                    "SELECT column_name AS \"Field\", data_type AS \"Type\", CASE WHEN data_type IN ('text', 'character varying', 'character') THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\" FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = {}",
                     sql_quote_literal(&tbl.to_ascii_lowercase(), driver)
                 );
                 if let Some(pat) = like_pat {
@@ -678,6 +678,23 @@ fn translate_show(toks: &[Tok], ns: &[usize], driver: DatabaseDriver) -> Option<
                 }
                 Some(q)
             }
+            DatabaseDriver::MySql => None,
+        };
+    }
+
+    // SHOW TABLE STATUS
+    if ns.get(1).is_some_and(|&i| toks[i].is_word("TABLE"))
+        && ns.get(2).is_some_and(|&i| toks[i].is_word("STATUS"))
+    {
+        return match driver {
+            DatabaseDriver::Sqlite => Some(
+                "SELECT name AS \"Name\", 0 AS \"Data_length\", 0 AS \"Index_length\" FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    .to_owned(),
+            ),
+            DatabaseDriver::Postgres => Some(
+                "SELECT c.relname AS \"Name\", pg_table_size(c.oid) AS \"Data_length\", pg_indexes_size(c.oid) AS \"Index_length\" FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'r'"
+                    .to_owned(),
+            ),
             DatabaseDriver::MySql => None,
         };
     }
@@ -818,7 +835,15 @@ fn translate_tokens(toks: &[Tok], driver: DatabaseDriver) -> String {
     out
 }
 
-fn fix_postgres_distinct_and_group_order(sql: String) -> String {
+fn fix_postgres_distinct_and_group_order(mut sql: String) -> String {
+    let upper = sql.to_ascii_uppercase();
+    // Case 0: PostgreSQL does not allow referencing a SELECT alias in HAVING.
+    if let Some(pos) = upper.find("HAVING TERM_TT_COUNT") {
+        let mut s = sql[..pos].to_owned();
+        s.push_str("HAVING COUNT(*)");
+        s.push_str(&sql[pos + "HAVING TERM_TT_COUNT".len()..]);
+        sql = s;
+    }
     let upper = sql.to_ascii_uppercase();
     // Case 1: SELECT DISTINCT YEAR(post_date) AS year, MONTH(post_date) AS month ... ORDER BY post_date DESC
     if upper.contains("SELECT DISTINCT")
@@ -1297,6 +1322,10 @@ fn render_arg(arg: &[Tok], driver: DatabaseDriver, p_idx: &mut usize) -> String 
     s.trim().to_owned()
 }
 
+fn is_pg_bare_placeholder(s: &str) -> bool {
+    s.starts_with('$') && s.len() > 1 && s[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
 fn try_translate_function(
     name: &str,
     inner: &[Tok],
@@ -1305,6 +1334,24 @@ fn try_translate_function(
 ) -> Option<String> {
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        // PostgreSQL `CONCAT` / `CONCAT_WS` accept `VARIADIC "any"`, so bare `$N`
+        // placeholders fail prepare with `could not determine data type of parameter $N`.
+        // Casting bare `$N` arguments to `TEXT` lets Postgres infer their wire type cleanly.
+        "CONCAT" | "CONCAT_WS" if driver == DatabaseDriver::Postgres => {
+            let args = split_args(inner);
+            let rendered: Vec<String> = args
+                .into_iter()
+                .map(|arg| {
+                    let s = render_arg(arg, driver, p_idx);
+                    if is_pg_bare_placeholder(&s) {
+                        format!("CAST({s} AS TEXT)")
+                    } else {
+                        s
+                    }
+                })
+                .collect();
+            Some(format!("{upper}({})", rendered.join(", ")))
+        }
         // FIELD(expr, v1, v2, ...) -> CASE expr WHEN v1 THEN 1 WHEN v2 THEN 2 ... ELSE 0 END
         "FIELD" => {
             let args = split_args(inner);
@@ -1836,5 +1883,32 @@ mod tests {
         };
         assert!(pg.contains("information_schema.columns"));
         assert!(pg.contains("table_name = 'wp_posts'"));
+
+        let TranslatedSql::Statement { sql: pg_full, .. } = translate(
+            "SHOW FULL COLUMNS FROM `wp_posts`",
+            DatabaseDriver::Postgres,
+        ) else {
+            panic!();
+        };
+        assert!(pg_full.contains("information_schema.columns"));
+        assert!(pg_full.contains("\"Collation\""));
+
+        let TranslatedSql::Statement { sql: pg_status, .. } =
+            translate("SHOW TABLE STATUS", DatabaseDriver::Postgres)
+        else {
+            panic!();
+        };
+        assert!(pg_status.contains("pg_table_size"));
+        assert!(pg_status.contains("\"Data_length\""));
+    }
+
+    #[test]
+    fn postgres_casts_bare_placeholders_inside_concat() {
+        let sql = "SELECT a.option_name, b.option_name, b.option_value FROM `wp_options` a, `wp_options` b WHERE a.option_name LIKE ? AND a.option_name NOT LIKE ? AND b.option_name = CONCAT(?, SUBSTRING(a.option_name, 12))";
+        let TranslatedSql::Statement { sql: pg, .. } = translate(sql, DatabaseDriver::Postgres)
+        else {
+            panic!();
+        };
+        assert!(pg.contains("CONCAT(CAST($3 AS TEXT), SUBSTRING(a.option_name, 12))"));
     }
 }

@@ -19,7 +19,7 @@ use std::{
 use tokio::runtime::{Builder as RtBuilder, Handle, Runtime};
 use tokio_postgres::{
     Client, Config as PgConfig, NoTls, Row as PgRow,
-    types::{ToSql, Type},
+    types::{FromSql, ToSql, Type},
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
@@ -461,6 +461,90 @@ fn adapt_pg_param(param: &DbParam, expected: &Type) -> PgBoxedParam {
     }
 }
 
+/// Minimal zero-dependency decoder for PostgreSQL binary `NUMERIC` wire format
+/// (used for `SUM(bigint)`, `AVG(...)`, and `DECIMAL`/`NUMERIC` columns).
+struct PgNumeric(String);
+
+impl<'a> FromSql<'a> for PgNumeric {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        decode_pg_numeric(raw)
+            .map(PgNumeric)
+            .ok_or_else(|| "invalid PostgreSQL numeric wire payload".into())
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
+fn decode_pg_numeric(raw: &[u8]) -> Option<String> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let ndigits = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
+    let sign = u16::from_be_bytes([raw[4], raw[5]]);
+    let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+
+    match sign {
+        0xC000 => return Some("NaN".to_owned()),
+        0xD000 => return Some("Infinity".to_owned()),
+        0xF000 => return Some("-Infinity".to_owned()),
+        0x0000 | 0x4000 => {}
+        _ => return None,
+    }
+    if raw.len() < 8 + ndigits * 2 {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        let off = 8 + i * 2;
+        digits.push(u16::from_be_bytes([raw[off], raw[off + 1]]));
+    }
+
+    let digit_at_place = |place: i32| -> u16 {
+        let k = weight - place;
+        if k >= 0 && (k as usize) < digits.len() {
+            digits[k as usize]
+        } else {
+            0
+        }
+    };
+
+    let mut out = String::new();
+    if sign == 0x4000 && (!digits.is_empty() || dscale > 0) {
+        out.push('-');
+    }
+
+    if ndigits == 0 || weight < 0 {
+        out.push('0');
+    } else {
+        for p in (0..=weight).rev() {
+            let d = digit_at_place(p);
+            if p == weight {
+                out.push_str(&d.to_string());
+            } else {
+                out.push_str(&format!("{d:04}"));
+            }
+        }
+    }
+
+    if dscale > 0 {
+        out.push('.');
+        let frac_groups = dscale.div_ceil(4) as i32;
+        let mut frac = String::with_capacity((frac_groups as usize) * 4);
+        for g in 1..=frac_groups {
+            let d = digit_at_place(-g);
+            frac.push_str(&format!("{d:04}"));
+        }
+        out.push_str(&frac[..dscale]);
+    }
+    Some(out)
+}
+
 fn pg_cell_to_bytes(row: &PgRow, idx: usize) -> Option<Vec<u8>> {
     let ty = row.columns()[idx].type_();
     match *ty {
@@ -489,6 +573,11 @@ fn pg_cell_to_bytes(row: &PgRow, idx: usize) -> Option<Vec<u8>> {
             .ok()
             .flatten()
             .map(|v| v.to_string().into_bytes()),
+        Type::NUMERIC => row
+            .try_get::<_, Option<PgNumeric>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| v.0.into_bytes()),
         Type::BOOL => row
             .try_get::<_, Option<bool>>(idx)
             .ok()
@@ -641,7 +730,8 @@ async fn run_single_pg(
     if let Some(pk) = returning_pk
         && !upper.contains("RETURNING")
     {
-        let with_returning = format!("{trimmed} RETURNING {pk}");
+        let base = trimmed.trim_end_matches(';').trim_end();
+        let with_returning = format!("{base} RETURNING {pk}");
         if let Ok(stmt) = client.prepare(&with_returning).await {
             let boxed: Vec<PgBoxedParam> = params
                 .iter()
@@ -760,5 +850,58 @@ mod tests {
             .unwrap();
         let inside = outer.block_on(async { run_pg(async { 20 + 22 }) });
         assert_eq!(inside, 42);
+    }
+
+    #[test]
+    fn decodes_pg_numeric_wire_format() {
+        let mk = |weight: i16, sign: u16, dscale: u16, digits: &[u16]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+            buf.extend_from_slice(&weight.to_be_bytes());
+            buf.extend_from_slice(&sign.to_be_bytes());
+            buf.extend_from_slice(&dscale.to_be_bytes());
+            for &d in digits {
+                buf.extend_from_slice(&d.to_be_bytes());
+            }
+            buf
+        };
+
+        assert_eq!(decode_pg_numeric(&mk(0, 0, 0, &[])).as_deref(), Some("0"));
+        assert_eq!(
+            decode_pg_numeric(&mk(0, 0, 2, &[])).as_deref(),
+            Some("0.00")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(0, 0, 0, &[42])).as_deref(),
+            Some("42")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(1, 0, 0, &[1])).as_deref(),
+            Some("10000")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(0, 0, 2, &[12, 3400])).as_deref(),
+            Some("12.34")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(-1, 0, 3, &[50])).as_deref(),
+            Some("0.005")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(-2, 0, 5, &[5000])).as_deref(),
+            Some("0.00005")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(-2, 0, 6, &[500])).as_deref(),
+            Some("0.000005")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(2, 0x4000, 0, &[12, 3456, 7890])).as_deref(),
+            Some("-1234567890")
+        );
+        assert_eq!(
+            decode_pg_numeric(&mk(0, 0xC000, 0, &[])).as_deref(),
+            Some("NaN")
+        );
     }
 }
