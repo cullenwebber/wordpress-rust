@@ -227,4 +227,13 @@ fn postgres_live_lifecycle_when_configured() {
     assert_eq!(distinct_posts.len(), 1);
     assert_eq!(distinct_posts[0].len(), 1);
     assert_eq!(distinct_posts[0][0].0, "ID");
+
+    // Verify MySQL hex string literal `X'...'` compares cleanly against TEXT on Postgres.
+    let by_hex = db
+        .query_column(
+            &mut conn,
+            "SELECT post_name FROM wp_posts WHERE post_name = X'6e656f6e2d706f7374'",
+        )
+        .unwrap();
+    assert_eq!(by_hex, vec![b"neon-post".to_vec()]);
 }

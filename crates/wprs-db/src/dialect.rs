@@ -319,6 +319,19 @@ fn sql_quote_literal(val: &str, driver: DatabaseDriver) -> String {
     format!("'{escaped}'")
 }
 
+fn decode_hex_literal(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
 /// Primary key column for each WordPress table suffix, used to append `RETURNING <pk>`
 /// on PostgreSQL `INSERT INTO` statements so `last_insert_id()` works automatically.
 pub fn table_auto_increment_pk(table_name: &str) -> Option<&'static str> {
@@ -1294,10 +1307,54 @@ fn emit_slice(toks: &[Tok], driver: DatabaseDriver, p_idx: &mut usize, out: &mut
             }
         }
 
-        // 9. Standalone `BINARY` prefix before expression (e.g. `BINARY col LIKE ...` or `WHERE BINARY ...`)
+        // 9. Standalone `BINARY` prefix or MySQL charset introducers (`_binary`, `_utf8mb4`, ...)
         if toks[i].is_word("BINARY") {
             // Skip `BINARY` keyword cleanly; on Postgres `=` is already case-sensitive.
             i = skip_space(toks, i + 1);
+            continue;
+        }
+        if let Tok::Word(w) = &toks[i]
+            && (w.eq_ignore_ascii_case("_binary")
+                || w.eq_ignore_ascii_case("_utf8mb4")
+                || w.eq_ignore_ascii_case("_utf8")
+                || w.eq_ignore_ascii_case("_utf8mb3")
+                || w.eq_ignore_ascii_case("_latin1")
+                || w.eq_ignore_ascii_case("_ascii"))
+        {
+            let next = skip_space(toks, i + 1);
+            if matches!(toks.get(next), Some(Tok::SingleQuoted(_)))
+                || (matches!(toks.get(next), Some(Tok::Word(x)) if x.eq_ignore_ascii_case("X"))
+                    && matches!(toks.get(next + 1), Some(Tok::SingleQuoted(_))))
+            {
+                i = next;
+                continue;
+            }
+        }
+
+        // 9b. MySQL hex string literal `X'...'` / `x'...'`:
+        // On Postgres `X'...'` is a `bit` string (causing `operator does not exist: text = bit`),
+        // and on SQLite `X'...'` is a `BLOB` (failing equality against `TEXT` columns).
+        // Decode to a standard single-quoted string literal so text comparisons work on both.
+        if let Tok::Word(w) = &toks[i]
+            && w.eq_ignore_ascii_case("X")
+            && let Some(Tok::SingleQuoted(hex)) = toks.get(i + 1)
+            && let Some(decoded) = decode_hex_literal(hex)
+        {
+            match std::str::from_utf8(&decoded) {
+                Ok(s) => out.push_str(&sql_quote_literal(s, driver)),
+                Err(_) => match driver {
+                    DatabaseDriver::Sqlite => {
+                        out.push_str("X'");
+                        out.push_str(hex);
+                        out.push('\'');
+                    }
+                    DatabaseDriver::Postgres | DatabaseDriver::MySql => {
+                        let lossy = String::from_utf8_lossy(&decoded);
+                        out.push_str(&sql_quote_literal(&lossy, driver));
+                    }
+                },
+            }
+            i += 2;
             continue;
         }
 
@@ -2175,5 +2232,21 @@ mod tests {
             panic!();
         };
         assert!(!pg2.contains("_wprs_ord_"));
+    }
+
+    #[test]
+    fn decodes_mysql_hex_string_literals_for_postgres_and_sqlite() {
+        let sql = "SELECT * FROM wp_terms t WHERE t.name = X'7477656e74797477656e747966697665' AND t.slug = _binary X'69742773'";
+        for drv in [DatabaseDriver::Postgres, DatabaseDriver::Sqlite] {
+            let TranslatedSql::Statement { sql: out, .. } = translate(sql, drv) else {
+                panic!();
+            };
+            assert!(
+                out.contains("t.name = 'twentytwentyfive'"),
+                "{drv:?}: {out}"
+            );
+            assert!(out.contains("t.slug = 'it''s'"), "{drv:?}: {out}");
+            assert!(!out.contains("_binary"), "{drv:?}: {out}");
+        }
     }
 }
