@@ -782,16 +782,20 @@ async fn run_single_pg(
         });
     }
 
-    let columns: Vec<String> = stmt
-        .columns()
-        .iter()
-        .map(|c| canonical_pg_column_name(original_sql, c.name()).into_owned())
-        .collect();
+    let mut visible_indices = Vec::with_capacity(stmt.columns().len());
+    let mut columns = Vec::with_capacity(stmt.columns().len());
+    for (idx, col) in stmt.columns().iter().enumerate() {
+        if col.name().starts_with("_wprs_ord_") {
+            continue;
+        }
+        visible_indices.push(idx);
+        columns.push(canonical_pg_column_name(original_sql, col.name()).into_owned());
+    }
     let pg_rows = client.query(&stmt, &refs).await.map_err(map_pg_err)?;
     let mut rows = Vec::with_capacity(pg_rows.len());
     for row in &pg_rows {
-        let mut vals = Vec::with_capacity(columns.len());
-        for i in 0..columns.len() {
+        let mut vals = Vec::with_capacity(visible_indices.len());
+        for &i in &visible_indices {
             vals.push(pg_cell_to_bytes(row, i));
         }
         rows.push(vals);

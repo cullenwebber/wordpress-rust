@@ -216,4 +216,15 @@ fn postgres_live_lifecycle_when_configured() {
         .query_column(&mut conn, "SELECT SUM(ID) FROM wp_posts")
         .unwrap();
     assert_eq!(sum_ids, vec![id.to_string().into_bytes()]);
+
+    // Verify SELECT DISTINCT ... ORDER BY non-projected column works and strips hidden _wprs_ord_*
+    let distinct_posts = db
+        .query_rows(
+            &mut conn,
+            "SELECT DISTINCT ID FROM wp_posts ORDER BY post_title ASC",
+        )
+        .unwrap();
+    assert_eq!(distinct_posts.len(), 1);
+    assert_eq!(distinct_posts[0].len(), 1);
+    assert_eq!(distinct_posts[0][0].0, "ID");
 }

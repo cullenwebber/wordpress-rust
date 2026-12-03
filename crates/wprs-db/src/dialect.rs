@@ -846,7 +846,8 @@ fn fix_postgres_distinct_and_group_order(mut sql: String) -> String {
     }
     let upper = sql.to_ascii_uppercase();
     // Case 1: SELECT DISTINCT YEAR(post_date) AS year, MONTH(post_date) AS month ... ORDER BY post_date DESC
-    if upper.contains("SELECT DISTINCT")
+    if upper.contains("SELECT")
+        && upper.contains("DISTINCT")
         && upper.contains("AS YEAR")
         && upper.contains("AS MONTH")
         && let Some(pos) = upper.rfind("ORDER BY POST_DATE DESC")
@@ -878,7 +879,250 @@ fn fix_postgres_distinct_and_group_order(mut sql: String) -> String {
             }
         }
     }
-    sql
+    // Case 3: General PostgreSQL rule: for `SELECT DISTINCT`, every `ORDER BY`
+    // expression must appear in the select list. Append missing expressions as
+    // hidden `_wprs_ord_N` columns (stripped by `postgres_backend` before returning rows).
+    ensure_pg_distinct_order_by_in_select_list(&sql)
+}
+
+/// Top-level word span `(start_byte, end_byte)` in `sql` (depth 0, outside quotes).
+fn top_level_word_spans(sql: &str) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            spans.push((start, i));
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Split `s` on commas at parenthesis depth 0 outside single/double quotes.
+fn split_top_level_sql_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn normalize_sql_expr(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut prev_space = false;
+    for ch in expr.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn strip_order_direction(item: &str) -> &str {
+    let mut s = item.trim();
+    loop {
+        let spans = top_level_word_spans(s);
+        let Some(&(last_s, last_e)) = spans.last() else {
+            break;
+        };
+        if last_e != s.len() {
+            break;
+        }
+        let last_word = &s[last_s..last_e];
+        if (last_word.eq_ignore_ascii_case("FIRST") || last_word.eq_ignore_ascii_case("LAST"))
+            && spans.len() >= 2
+        {
+            let (prev_s, prev_e) = spans[spans.len() - 2];
+            if s[prev_s..prev_e].eq_ignore_ascii_case("NULLS") {
+                s = s[..prev_s].trim_end();
+                continue;
+            }
+        }
+        if last_word.eq_ignore_ascii_case("ASC") || last_word.eq_ignore_ascii_case("DESC") {
+            s = s[..last_s].trim_end();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn ensure_pg_distinct_order_by_in_select_list(sql: &str) -> String {
+    let words = top_level_word_spans(sql);
+    if words.len() < 4 {
+        return sql.to_owned();
+    }
+    let w = |idx: usize| &sql[words[idx].0..words[idx].1];
+    if !w(0).eq_ignore_ascii_case("SELECT") || !w(1).eq_ignore_ascii_case("DISTINCT") {
+        return sql.to_owned();
+    }
+    if w(2).eq_ignore_ascii_case("ON") {
+        return sql.to_owned();
+    }
+    let distinct_end = words[1].1;
+    let Some(from_word_idx) = words
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find_map(|(idx, &(s, e))| sql[s..e].eq_ignore_ascii_case("FROM").then_some(idx))
+    else {
+        return sql.to_owned();
+    };
+    let from_start = words[from_word_idx].0;
+
+    // Find the last top-level `ORDER BY` after `FROM`
+    let mut order_by_word_idx = None;
+    for idx in (from_word_idx + 1)..words.len().saturating_sub(1) {
+        if w(idx).eq_ignore_ascii_case("ORDER") && w(idx + 1).eq_ignore_ascii_case("BY") {
+            order_by_word_idx = Some(idx);
+        }
+    }
+    let Some(order_idx) = order_by_word_idx else {
+        return sql.to_owned();
+    };
+    let order_expr_start = words[order_idx + 1].1;
+    let order_expr_end = words
+        .iter()
+        .skip(order_idx + 2)
+        .find_map(|&(s, e)| {
+            let kw = &sql[s..e];
+            (kw.eq_ignore_ascii_case("LIMIT")
+                || kw.eq_ignore_ascii_case("OFFSET")
+                || kw.eq_ignore_ascii_case("FETCH")
+                || kw.eq_ignore_ascii_case("FOR")
+                || kw.eq_ignore_ascii_case("UNION")
+                || kw.eq_ignore_ascii_case("INTERSECT")
+                || kw.eq_ignore_ascii_case("EXCEPT"))
+            .then_some(s)
+        })
+        .unwrap_or(sql.len());
+
+    // Collect normalized expressions & aliases already in the SELECT list
+    let select_list = &sql[distinct_end..from_start];
+    let mut existing: Vec<String> = Vec::new();
+    for item in split_top_level_sql_commas(select_list) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        existing.push(normalize_sql_expr(trimmed));
+        let item_words = top_level_word_spans(trimmed);
+        if let Some(as_pos) = item_words
+            .iter()
+            .position(|&(s, e)| trimmed[s..e].eq_ignore_ascii_case("AS"))
+            && as_pos + 1 < item_words.len()
+        {
+            let expr_part = trimmed[..item_words[as_pos].0].trim();
+            let alias_part = trimmed[item_words[as_pos + 1].0..].trim().trim_matches('"');
+            existing.push(normalize_sql_expr(expr_part));
+            existing.push(normalize_sql_expr(alias_part));
+        }
+    }
+
+    let order_slice = sql[order_expr_start..order_expr_end]
+        .trim()
+        .trim_end_matches(';');
+    let mut extra: Vec<String> = Vec::new();
+    let mut added_norm: Vec<String> = Vec::new();
+    for item in split_top_level_sql_commas(order_slice) {
+        let expr = strip_order_direction(item);
+        if expr.is_empty() || expr.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let norm = normalize_sql_expr(expr);
+        if existing.contains(&norm) || added_norm.contains(&norm) {
+            continue;
+        }
+        let col_idx = extra.len();
+        added_norm.push(norm);
+        extra.push(format!("{expr} AS _wprs_ord_{col_idx}"));
+    }
+
+    if extra.is_empty() {
+        return sql.to_owned();
+    }
+
+    format!(
+        "{}, {} {}",
+        sql[..from_start].trim_end(),
+        extra.join(", "),
+        &sql[from_start..]
+    )
 }
 
 fn emit_slice(toks: &[Tok], driver: DatabaseDriver, p_idx: &mut usize, out: &mut String) {
@@ -1910,5 +2154,26 @@ mod tests {
             panic!();
         };
         assert!(pg.contains("CONCAT(CAST($3 AS TEXT), SUBSTRING(a.option_name, 12))"));
+    }
+
+    #[test]
+    fn postgres_appends_hidden_order_by_expressions_for_select_distinct() {
+        let sql = "SELECT DISTINCT t.term_id, tr.object_id FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy IN ('category') AND tr.object_id IN (1) ORDER BY t.name ASC";
+        let TranslatedSql::Statement { sql: pg, .. } = translate(sql, DatabaseDriver::Postgres)
+        else {
+            panic!();
+        };
+        assert!(pg.starts_with(
+            "SELECT DISTINCT t.term_id, tr.object_id, t.name AS _wprs_ord_0 FROM wp_terms AS t"
+        ));
+
+        // Already-projected expression should NOT be duplicated.
+        let already = "SELECT DISTINCT p.ID FROM wp_posts AS p ORDER BY p.ID DESC LIMIT 0, 5";
+        let TranslatedSql::Statement { sql: pg2, .. } =
+            translate(already, DatabaseDriver::Postgres)
+        else {
+            panic!();
+        };
+        assert!(!pg2.contains("_wprs_ord_"));
     }
 }
